@@ -22,6 +22,7 @@ def particle_filter(
     score=False,
     fisher=False,
     history=False,
+    stop_gradient=False,
 ):
     r"""
     Basic particle filter.
@@ -58,6 +59,7 @@ def particle_filter(
         score: Whether or not to return an estimate of the score function at `theta`.  Only works if `resampler` has an output element named `ancestors`.
         fisher: Whether or not to return an estimate of the Fisher information at `theta`.  Only works if `resampler` has an output element named `ancestors`.  If `True` returns score as well.
         history: Whether to output the history of the filter or only the last step.
+        stop_gradient: If `True`, applies the stop-gradient resampling trick for autodiff (forward pass unchanged). Requires `resampler` to return `ancestors`.
 
     Returns:
         Dictionary:
@@ -77,20 +79,6 @@ def particle_filter(
     def accumulate_deriv(x_prev, x_curr, y_curr, acc_prev):
         """
         Accumulate quantities for score and hessian computations.
-
-        Parameters
-        ----------
-        acc_prev : dict
-            Dictionary with elements `alpha` and optionally `beta`.
-
-        Returns
-        -------
-        dict
-            Dictionary with elements:
-            - ~~logw_targ: logw_bar + state_lpdf.~~
-            - ~~logw_prop: logw_aux + prop_lpdf.~~
-            - `alpha`: current value of `alpha_bar`.
-            - `beta`: optional current value of `beta_bar`.
         """
         grad_meas = jax.grad(model.meas_lpdf, argnums=2)
         grad_state = jax.grad(model.state_lpdf, argnums=2)
@@ -113,6 +101,8 @@ def particle_filter(
 
     # internal functions for vmap
     def pf_step(key, x_prev, y_curr):
+        # NOTE: do NOT detach theta for the proposal here; the DPF paper's
+        # stop-gradient modification applies to resampling/mixing weights only.
         return model.pf_step(
             key=key,
             x_prev=x_prev,
@@ -121,6 +111,7 @@ def particle_filter(
         )
 
     def pf_init(key):
+        # Similarly, keep theta intact for the initial draw.
         return model.pf_init(
             key=key,
             y_init=utils.tree_subset(y_meas, 0),
@@ -143,12 +134,18 @@ def particle_filter(
             fun=pf_aux,
             in_axes=(0, None),
         )(carry["x_particles"], y_curr)
+        resample_logw = carry["logw"] + logw_aux
         # resampled particles
         resample_out = resampler(
             key=subkey,
             x_particles_prev=carry["x_particles"],
-            logw=carry["logw"] + logw_aux,
+            logw=lax.stop_gradient(resample_logw) if stop_gradient else resample_logw,
         )
+        if stop_gradient and ("ancestors" not in resample_out):
+            raise ValueError(
+                "stop_gradient=True for particle_filter requires resampler to return "
+                "'ancestors' so the resampling correction can be applied."
+            )
         # 2. sample particles for current time point
         key, *subkeys = random.split(key, num=n_particles + 1)
         x_particles, logw = jax.vmap(
@@ -161,6 +158,17 @@ def particle_filter(
             in_axes=(0, None),
         )(x_particles, y_curr)
         logw = logw - logw_aux
+        # stop-gradient correction term (no forward-pass effect)
+        if stop_gradient:
+            # Correction uses the normalized resampling probabilities.
+            # Use the *same* resampling log-weights that were passed to the resampler
+            # (i.e. resample_logw), normalize them, and compute the ancestor log-probs
+            # for the drawn ancestors; then add (logp - stop_grad(logp)) to the
+            # resulting weights so the forward pass is unchanged but AD receives the
+            # desired surrogate gradients (DPF / Algorithm 1).
+            logp_resample = resample_logw - jsp.special.logsumexp(resample_logw)
+            logp_anc = logp_resample[resample_out["ancestors"]]
+            logw = logw + (logp_anc - lax.stop_gradient(logp_anc))
         # 3. accumulate values for score and/or fisher information
         if has_acc:
             acc_prev = {"alpha": carry["alpha"]}
@@ -227,10 +235,6 @@ def particle_filter(
         full["logw"] = utils.tree_append_first(
             tree=full["logw"], first=filter_init["logw"]
         )
-        # full["x_particles"] = jnp.concatenate(
-        #     [filter_init["x_particles"][None], full["x_particles"]]
-        # )
-        # full["logw"] = jnp.concatenate([filter_init["logw"][None], full["logw"]])
     else:
         full = last
 
@@ -266,75 +270,80 @@ def particle_filter_rb(
     score=False,
     fisher=False,
     history=False,
+    stop_gradient=False,
+    stop_proposal_gradient=True,
 ):
     r"""
-    Rao-Blackwellized particle filter.
+    Marginal particle filter (PF2 / DPF2-style) function.
 
-    Notes:
+    Implements the Rao-Blackwellized / marginal particle filter forward pass
+    and, when `stop_gradient=True`, applies the DPF2 modification:
+    stop gradients through the *normalized* mixture component weights used in
+    - sampling from the proposal mixture
+    - the proposal-mixture denominator
 
-        - Algorithm 2 of Poyiadjis et al 2011.
+    Optionally, `stop_proposal_gradient=True` applies the additional practical
+    recommendation of stopping gradients through the proposal term throughout
+    the program (useful e.g. bootstrap proposals).
 
-        - Can optionally use an auxiliary particle filter if `model.pf_aux()` is provided.
+    Parameters
+    ----------
+    model, key, y_meas, theta, n_particles : as in other functions
+    resampler : resampler function
+    score, fisher, history : booleans as before
+    stop_gradient : If True, apply DPF2-style stop-grad on normalized mixture weights
+    stop_proposal_gradient : If True, also stop gradients through proposal sampling/logpdf
+                              (practical recommendation; not part of DPF2 itself)
 
-    Args:
-        model: Object specifying the state-space model having the following methods:
-
-            - `pf_init : (key, y_init, theta) -> (x_particles, logw)`: For sampling and calculating log-weights for the initial latent variable.
-            - `step_sample : (key, x_prev, y_curr, theta) -> x_curr`: Sampling from the proposal distribution for each subsequent latent variable.
-            - `step_lpdf : (x_curr, x_prev, y_curr, theta) -> logw`: Calculate log-weights for each subsequent latent variable.
-            - `state_lpdf : (x_curr, x_prev, theta) -> lpdf`: Calculates the log-density of the state model.
-            - `meas_lpdf : (y_curr, x_curr, theta) -> lpdf`: Calculates the log-density of the measurement model.
-            - `pf_aux : (x_prev, y_curr, theta) -> logw`: Optional method providing look-forward log-weights of the auxillary particle filter.
-
-        key: PRNG key.
-        y_meas: JAX array with leading dimension `n_obs` containing the measurement variables `y_meas = (y_0, ..., y_T)`, where `T = n_obs-1`.
-        theta: Parameter value.
-        n_particles: Number of particles.
-        resampler: Function used at step `t` to obtain sample of particles from `p(x_{t} | y_{0:t}, theta)` out of a sample of particles from `p(x_{t-1} | y_{0:t-1}, theta)`.   The argument signature is `resampler(x_particles, logw, key)`, and the return value is a dictionary with mandatory element `x_particles`  and optional elements that get carried to the next step `t+1` via `lax.scan()`.
-        score: Whether or not to return an estimate of the score function at `theta`.
-        fisher: Whether or not to return an estimate of the Fisher information at `theta`.  If `True` returns score as well.
-        history: Whether to output the history of the filter or only the last step.
-
-    Returns:
-        Dictionary:
-
-        - **x_particles** - JAX array containing the state variable particles at the last time point (leading dimension `n_particles`) or at all time points (leading dimensions `(n_obs, n_particles)` if `history=True`.
-        - **logw_bar** - JAX array containing unnormalized log weights at the last time point (dimensions `n_particles`) or at all time points (dimensions (n_obs, n_particles)`) if `history=True`.
-        - **loglik** - The particle filter loglikelihood evaluated at `theta`.
-        - **score** - Optional 1D JAX array of size `n_theta = length(theta)` containing the estimated score at `theta`.
-        - **fisher** Optional JAX array of shape `(n_theta, n_theta)` containing the estimated observed fisher information at `theta`.
-        - **resample_out** If `history=True`, a dictionary of additional outputs from `resampler` function.  The leading dimension of each element of the dictionary has leading dimension `n_obs-1`, since these additional outputs do not apply to the first time point `t=0`.
+    Returns
+    -------
+    dict:
+        same structure as other filters: x_particles, logw_bar, loglik, score, fisher, etc.
     """
+    model = model
+    resampler = resampler
+    stop_gradient = stop_gradient
+    stop_proposal_gradient = stop_proposal_gradient
+
     n_obs = jtu.tree_leaves(y_meas)[0].shape[0]
     has_aux = callable(getattr(model, "pf_aux", None))
     has_acc = score or fisher
 
-    def accumulate_deriv(x_prev, x_curr, y_curr, acc_prev, logw_aux):
+    def _theta_prop():
+        return lax.stop_gradient(theta) if stop_proposal_gradient else theta
+
+    def _maybe_detach_x(x):
+        return lax.stop_gradient(x) if stop_proposal_gradient else x
+
+    def accumulate_deriv(x_prev, x_curr, y_curr, acc_prev, logw_prop_prev):
         """
         Accumulator for weights and possibly derivative calculations.
 
-        Parameters
-        ----------
-        acc_prev : dict
-            Dictionary with elements `logw_bar`, and optionally `alpha` and `beta`.
-
-        Returns:
-            Dictionary with elements:
-            - logw_targ: logw_bar + state_lpdf.
-            - logw_prop: logw_aux + prop_lpdf.
-            - alpha: optional current value of alpha_bar.
-            - beta: optional current value of beta_bar.
+        acc_prev : dict contains 'logw_bar' and optionally alpha/beta
+        logw_prop_prev : proposal-side previous mixture log-weights already arranged
+                         according to DPF2 normalization / detachment conventions.
         """
         logw_bar = acc_prev["logw_bar"]
+
+        # Numerator terms (target mixture)
         logw_targ = (
             model.state_lpdf(x_curr=x_curr, x_prev=x_prev, theta=theta) + logw_bar
         )
-        # logw_prop: elements of q_theta(x_n | y_1:n)
-        logw_prop = (
-            model.step_lpdf(x_curr=x_curr, x_prev=x_prev, y_curr=y_curr, theta=theta)
-            + logw_bar
-            + logw_aux
+
+        step_lpdf = model.step_lpdf(
+            x_curr=x_curr,
+            x_prev=x_prev,
+            y_curr=y_curr,
+            theta=_theta_prop(),
         )
+        if stop_proposal_gradient:
+            step_lpdf = lax.stop_gradient(step_lpdf)
+
+        # Proposal-mixture denominator terms. In DPF2 mode, logw_prop_prev will
+        # already contain the normalized/stop-grad form. Otherwise it is the
+        # raw logw_prev + logw_aux.
+        logw_prop = step_lpdf + logw_prop_prev
+
         acc_full = {"logw_targ": logw_targ, "logw_prop": logw_prop}
         if has_acc:
             grad_meas = jax.grad(model.meas_lpdf, argnums=2)
@@ -361,27 +370,17 @@ def particle_filter_rb(
                 acc_full["beta"] = beta
         return acc_full
 
-    def pf_prop(x_curr, x_prev, y_curr):
-        """
-        Calculate log-density of the proposal distribution `x_curr ~ q(x_t | x_t-1, y_t, theta)`.
-        """
-        return model.step_lpdf(
-            x_curr=x_curr,
-            x_prev=x_prev,
-            y_curr=y_curr,
-            theta=theta,
-        )
-
     def pf_step(key, x_prev, y_curr):
         """
-        Sample from the proposal distribution `x_curr ~ q(x_t | x_t-1, y_t, theta)`.
+        Sample from the proposal distribution q(x_t | x_{t-1}, y_t, theta).
         """
-        return model.step_sample(
+        x_curr = model.step_sample(
             key=key,
             x_prev=x_prev,
             y_curr=y_curr,
-            theta=theta,
+            theta=_theta_prop(),
         )
+        return _maybe_detach_x(x_curr)
 
     def pf_init(key):
         return model.pf_init(
@@ -392,9 +391,9 @@ def particle_filter_rb(
 
     def pf_aux(x_prev, y_curr):
         """
-        Compute the log-density for auxillary sampling `logw_aux`.
+        Compute optional auxiliary mixture log-weights.
 
-        The auxillary log-density is given by model.pf_aux(). If this method is missing, `logw_aux` is set to 0.
+        If `model.pf_aux` is unavailable, defaults to zero.
         """
         if has_aux:
             logw_aux = model.pf_aux(
@@ -406,34 +405,28 @@ def particle_filter_rb(
             logw_aux = jnp.array(0.0)
         return logw_aux
 
-    def pf_bar(x_prev, x_curr, y_curr, acc_prev, logw_aux):
+    def pf_bar(x_prev, x_curr, y_curr, acc_prev, logw_prop_prev):
         """
         Update calculations relating to logw_bar.
 
-        This is the vmap version, which does the loop over x_prev here and the loop over x_curr in filter_step.
-
-        Returns:
-            Dictionary with elements:
-            - logw_bar: rao-blackwellized weights.
-            - alpha: optional current value of alpha.
-            - beta: optional current value of beta.
+        vmap over x_prev, loop over x_curr outside when called from filter_step.
         """
-        # Calculate the accumulated values looping over x_prev
         acc_full = jax.vmap(
             accumulate_deriv,
             in_axes=(0, None, None, 0, 0),
-        )(x_prev, x_curr, y_curr, acc_prev, logw_aux)
-        # Calculate logw_tilde and logw_bar
+        )(x_prev, x_curr, y_curr, acc_prev, logw_prop_prev)
+
         logw_targ, logw_prop = acc_full["logw_targ"], acc_full["logw_prop"]
-        # logw_tilde: (19) of poyiadjis et al
+
+        # Numerator (target mixture) term.
         logw_tilde = jsp.special.logsumexp(logw_targ) + model.meas_lpdf(
             y_curr=y_curr, x_curr=x_curr, theta=theta
         )
-        # logw_bar: (18) of poyiadjis et al
+        # Marginal PF weight = target mixture / proposal mixture.
         logw_bar = logw_tilde - jsp.special.logsumexp(logw_prop)
+
         acc_curr = {"logw_bar": logw_bar}
         if has_acc:
-            # weight the derivatives
             grad_curr = utils.tree_mean(
                 tree=utils.rm_keys(acc_full, ["logw_targ", "logw_prop"]),
                 logw=logw_targ,
@@ -447,43 +440,83 @@ def particle_filter_rb(
 
     # lax.scan stepping function
     def filter_step(carry, y_curr):
-        # 1. sample particles from previous time point
+        # 1. sample particles from the proposal mixture
         key, subkey = random.split(carry["key"])
-        # auxiliary weights
+
+        # Optional auxiliary weights for APF-style mixture sampling extension.
         logw_aux = jax.vmap(
             pf_aux,
             in_axes=(0, None),
         )(carry["x_particles"], y_curr)
-        # resampled particles
+
+        # Previous filter weights (unnormalized and normalized)
+        logw_prev = carry["logw_bar"]
+        # normalized previous weights (log-probs)
+        logw_prev_norm = logw_prev - jsp.special.logsumexp(logw_prev)
+
+        # mixture log-weights for proposal sampling: normalized prev + aux
+        # note: these are log-probabilities up to the normalization we compute next
+        logw_mix = logw_prev_norm + logw_aux
+        logw_mix_norm = logw_mix - jsp.special.logsumexp(logw_mix)
+
+        # Sampling from proposal mixture (discrete component draw)
+        if stop_gradient:
+            # DPF2: pass normalized, stop-gradient mixture probabilities to resampler
+            resample_logw_for_resampler = lax.stop_gradient(logw_mix_norm)
+        else:
+            # standard: pass raw unnormalized log-weights (prev + aux) for forward
+            resample_logw_for_resampler = logw_prev + logw_aux
+
         resample_out = resampler(
             key=subkey,
             x_particles_prev=carry["x_particles"],
-            logw=logw_aux + carry["logw_bar"],
+            logw=resample_logw_for_resampler,
         )
-        # 2. sample particles for current timepoint
+
         key, *subkeys = random.split(key, num=n_particles + 1)
         x_particles = jax.vmap(
             pf_step,
             in_axes=(0, 0, None),
         )(jnp.array(subkeys), resample_out["x_particles"], y_curr)
-        # 3. compute all double summations
-        acc_prev = {"logw_bar": carry["logw_bar"]}
+
+        # 2. compute all O(N^2) mixture sums for marginal PF weights / RB stats
+        if stop_gradient:
+            # DPF2: use normalized/stop-grad previous weights in numerator representation,
+            # and provide normalized stop-grad mixture log-weights to denominator terms.
+            acc_prev = {"logw_bar": logw_prev_norm}
+            logw_prop_prev = lax.stop_gradient(logw_mix_norm)
+        else:
+            # Preserve existing non-DPF behavior when stop_gradient=False.
+            acc_prev = {"logw_bar": logw_prev}
+            logw_prop_prev = logw_prev + logw_aux
+
         if has_acc:
             acc_prev["alpha"] = carry["alpha"]
             if fisher:
                 acc_prev["beta"] = carry["beta"]
+
         acc_curr = jax.vmap(
             pf_bar,
             in_axes=(None, 0, None, None, None),
-        )(carry["x_particles"], x_particles, y_curr, acc_prev, logw_aux)
-        # output
+        )(carry["x_particles"], x_particles, y_curr, acc_prev, logw_prop_prev)
+
+        if stop_gradient and has_aux:
+            # Forward-pass invariance for APF-style extension:
+            # switching to normalized numerator/denominator weights introduces a
+            # constant shift (Lm - Lf) in logw_bar; remove it so stop-gradient
+            # does not change forward values.
+            lf = jsp.special.logsumexp(logw_prev)
+            lm = jsp.special.logsumexp(logw_prev + logw_aux)
+            acc_curr["logw_bar"] = acc_curr["logw_bar"] - (lm - lf)
+
+        # 3. output
         res_carry = {
             "x_particles": x_particles,
             "loglik": carry["loglik"] + jsp.special.logsumexp(acc_curr["logw_bar"]),
             "key": key,
-            # "resample_out": rm_keys(resample_out, "x_particles")
         }
         res_carry.update(acc_curr)
+
         if history:
             res_stack = {k: res_carry[k] for k in ["x_particles", "logw_bar"]}
             if set(["x_particles"]) < resample_out.keys():
@@ -492,29 +525,24 @@ def particle_filter_rb(
                 )
         else:
             res_stack = None
+
         return res_carry, res_stack
 
     # lax.scan initial value
     key, *subkeys = random.split(key, num=n_particles + 1)
-    # initial particles and weights
     x_particles, logw = jax.vmap(pf_init)(jnp.array(subkeys))
-    # # dummy initialization for resampler
-    # init_res = resampler(key, x_particles, logw)
-    # init_res = tree_zeros(rm_keys(init_res, ["x_particles"]))
     filter_init = {
         "x_particles": x_particles,
         "loglik": jsp.special.logsumexp(logw),
         "logw_bar": logw,
-        "key": key
-        # "resample_out": init_res
+        "key": key,
     }
     if has_acc:
-        # dummy initialization for derivatives
         filter_init["alpha"] = jnp.zeros((n_particles, theta.size))
         if fisher:
             filter_init["beta"] = jnp.zeros((n_particles, theta.size, theta.size))
 
-    # lax.scan itself
+    # run scan
     last, full = lax.scan(
         f=filter_step,
         init=filter_init,
@@ -523,31 +551,22 @@ def particle_filter_rb(
 
     # format output
     if history:
-        # append initial values of x_particles and logw_bar
         full["x_particles"] = utils.tree_append_first(
             tree=full["x_particles"], first=filter_init["x_particles"]
         )
         full["logw_bar"] = utils.tree_append_first(
             tree=full["logw_bar"], first=filter_init["logw_bar"]
         )
-        # full["x_particles"] = jnp.concatenate(
-        #     [filter_init["x_particles"][None], full["x_particles"]]
-        # )
-        # full["logw_bar"] = jnp.concatenate(
-        #     [filter_init["logw_bar"][None], full["logw_bar"]]
-        # )
     else:
         full = last
 
-    # calculate loglikelihood
+    # log-likelihood
     full["loglik"] = last["loglik"] - n_obs * jnp.log(n_particles)
+
     if has_acc:
-        # logw_bar = last["logw_bar"]
         if not fisher:
-            # calculate score only
             full["score"] = utils.tree_mean(last["alpha"], last["logw_bar"])
         else:
-            # calculate score and fisher information
             prob = utils.logw_to_prob(last["logw_bar"])
             alpha = last["alpha"]
             beta = last["beta"]

@@ -141,6 +141,25 @@ def bm_loglik_basic(theta, y_meas, key, n_particles):
     )["loglik"])(theta, subkeys)
     return jnp.squeeze(ll)
 
+def bm_loglik_sg(theta, y_meas, key, n_particles):
+    """
+    Basic particle filter approximation of the loglikelihood.
+    """
+    theta = jnp.atleast_2d(theta)
+    subkeys = jax.random.split(key, num=theta.shape[0])
+    ll = jax.vmap(lambda _theta, _key: pf.particle_filter(
+        model=bm_model,
+        key=_key,
+        y_meas=y_meas,
+        n_particles=n_particles,
+        theta=_theta,
+        history=False,
+        score=False,
+        fisher=False,
+        stop_gradient=True
+    )["loglik"])(theta, subkeys)
+    return jnp.squeeze(ll)
+
 def bm_loglik_rb(theta, y_meas, key, n_particles):
     """
     RB particle filter approximation of the loglikelihood.
@@ -156,6 +175,25 @@ def bm_loglik_rb(theta, y_meas, key, n_particles):
         history=False,
         score=False,
         fisher=False
+    )["loglik"])(theta, subkeys)
+    return jnp.squeeze(ll)
+
+def bm_loglik_rb_sg(theta, y_meas, key, n_particles):
+    """
+    RB particle filter approximation of the loglikelihood.
+    """
+    theta = jnp.atleast_2d(theta)
+    subkeys = jax.random.split(key, num=theta.shape[0])
+    ll = jax.vmap(lambda _theta, _key: pf.particle_filter_rb(
+        model=bm_model,
+        key=_key,
+        y_meas=y_meas,
+        n_particles=n_particles,
+        theta=_theta,
+        history=False,
+        score=False,
+        fisher=False,
+        stop_gradient=True
     )["loglik"])(theta, subkeys)
     return jnp.squeeze(ll)
 
@@ -203,6 +241,21 @@ bm_ll_rb = jax.jit(partial(bm_loglik_rb, y_meas=y_meas,
                              n_particles=n_particles_rb, key=subkey))
 
 %timeit bm_ll_rb(theta_true)
+
+# jit-compiled SG particle filter
+n_particles_sg = 2500
+key, subkey = jax.random.split(key)
+bm_ll_sg = jax.jit(partial(bm_loglik_sg, y_meas=y_meas, n_particles=n_particles_sg, key=subkey))
+
+%timeit bm_ll_sg(theta_true)
+
+# jit-compiled RB SG particle filter
+n_particles_rb = 400
+key, subkey = jax.random.split(key)
+bm_ll_rb_sg = jax.jit(partial(bm_loglik_rb_sg, y_meas=y_meas,
+                             n_particles=n_particles_rb, key=subkey))
+
+%timeit bm_ll_rb_sg(theta_true)
 ```
 
 ## Projection Plots
@@ -246,12 +299,32 @@ df_rb = pjp.proj_plot(
     vectorized=True,
     plot=False
 )
+
+df_sg = pjp.proj_plot(
+    fun=bm_ll_sg,
+    x_opt=theta_true, 
+    x_lims=theta_lims, 
+    x_names=theta_names, 
+    n_pts=n_pts,
+    vectorized=True,
+    plot=False
+)
+
+df_rb_sg = pjp.proj_plot(
+    fun=bm_ll_rb_sg,
+    x_opt=theta_true, 
+    x_lims=theta_lims, 
+    x_names=theta_names, 
+    n_pts=n_pts,
+    vectorized=True,
+    plot=False
+)
 ```
 
 ```{python}
 #merge data frames and plot them
-plot_df = pd.concat([df_exact, df_basic, df_rb], ignore_index=True)
-plot_df["method"] = np.repeat(["exact", "pf_basic", "pf_rb"], len(df_exact["variable"]))
+plot_df = pd.concat([df_exact, df_basic, df_rb, df_sg, df_rb_sg], ignore_index=True)
+plot_df["method"] = np.repeat(["exact", "pf_basic", "pf_rb", "pf_sg", "pf_rb_sg"], len(df_exact["variable"]))
 rp = sns.relplot(
     data=plot_df, kind="line",
     x="x", y="y", 
@@ -281,6 +354,8 @@ Here we'll check the three gradient algorithms:
 1. `auto`: Automatic differentiation through the multinomial sampler (known to be biased).
 2. `acc`: The "accumulator" method of [@cappe.moulines05] through the basic particle filter (unbiased but high variance).
 3. `rb`: The method of [@poyiadjis.etal11] through the RB particle filter (unbiased and low variance).
+4. `sg`: The stop-gradient method of <TODO>
+5. `rb-sg`: The <TODO>
 
 For simplicity we'll just check the gradient estimators at the "true" value of $\tth$, i.e., the one used to simulate the data.  In the code below, we use the term "score" for $\nabla \ell(\tth)$, which is the technical term for the gradient of the loglikelihood function.
 
@@ -288,12 +363,18 @@ For simplicity we'll just check the gradient estimators at the "true" value of $
 # exact score function
 bm_score_exact = jax.jit(jax.grad(partial(bm_loglik_exact, y_meas=y_meas)))
 
-
 # auto score function
 @partial(jax.jit, static_argnums=(2,))
 def bm_score_auto(theta, key, n_particles):
     return jax.grad(bm_loglik_basic)(theta, y_meas, key, n_particles)
 
+@partial(jax.jit, static_argnums=(2,))
+def bm_score_sg(theta, key, n_particles):
+    return jax.grad(bm_loglik_sg)(theta, y_meas, key, n_particles)
+
+@partial(jax.jit, static_argnums=(2,))
+def bm_score_rb_sg(theta, key, n_particles):
+    return jax.grad(bm_loglik_rb_sg)(theta, y_meas, key, n_particles)
 
 # acc score function
 @partial(jax.jit, static_argnums=(2,))
@@ -341,6 +422,8 @@ n_particles_rb = 100
 %timeit bm_score_auto(theta_true, key, n_particles_basic)
 %timeit bm_score_acc(theta_true, key, n_particles_basic)
 %timeit bm_score_rb(theta_true, key, n_particles_rb)
+%timeit bm_score_sg(theta_true, key, n_particles_basic)
+%timeit bm_score_rb_sg(theta_true, key, n_particles_rb)
 ```
 
 ## Accuracy Comparisons
@@ -354,11 +437,15 @@ score_exact = bm_score_exact(theta_true)
 score_auto = []
 score_acc = []
 score_rb = []
+score_sg = []
+score_rb_sg = []
 
 for i in range(n_sim):
     score_auto += [bm_score_auto(theta_true, subkeys[i], n_particles_basic)]
     score_acc += [bm_score_acc(theta_true, subkeys[i], n_particles_basic)]
     score_rb += [bm_score_rb(theta_true, subkeys[i], n_particles_rb)]
+    score_sg += [bm_score_sg(theta_true, subkeys[i], n_particles_basic)]
+    score_rb_sg += [bm_score_rb_sg(theta_true, subkeys[i], n_particles_rb)]
 ```
 
 ```{python}
@@ -367,9 +454,11 @@ plot_df = (
     "theta": np.tile(theta_names, n_sim),
     "auto": np.array(score_auto).ravel(),
     "acc": np.array(score_acc).ravel(),
-    "rb": np.array(score_rb).ravel()
+    "rb": np.array(score_rb).ravel(),
+    "sg": np.array(score_sg).ravel(),
+    "rb_sg": np.array(score_rb_sg).ravel()
 })
-    .melt(id_vars=["theta"], value_vars=["auto", "acc", "rb"], var_name="method")
+    .melt(id_vars=["theta"], value_vars=["auto", "acc", "rb", "sg", "rb_sg"], var_name="method")
 )
 
 g = sns.catplot(
@@ -422,6 +511,11 @@ def bm_fisher_auto(theta, key, n_particles):
     hess = jax.jacfwd(jax.jacrev(bm_loglik_basic))(theta, y_meas, key, n_particles)
     return -hess
 
+# auto fisher information
+@partial(jax.jit, static_argnums=(2,))
+def bm_fisher_sg(theta, key, n_particles):
+    hess = jax.jacfwd(jax.jacrev(bm_loglik_sg))(theta, y_meas, key, n_particles)
+    return -hess
 
 # acc fisher information
 @partial(jax.jit, static_argnums=(2,))
@@ -467,6 +561,7 @@ n_particles_rb = 100
 %timeit bm_fisher_auto(theta_true, key, n_particles_basic)
 %timeit bm_fisher_acc(theta_true, key, n_particles_basic)
 %timeit bm_fisher_rb(theta_true, key, n_particles_rb)
+%timeit bm_fisher_sg(theta_true, key, n_particles_basic)
 ```
 
 ## Accuracy Comparisons
@@ -480,11 +575,13 @@ fisher_exact = bm_fisher_exact(theta_true)
 fisher_auto = []
 fisher_acc = []
 fisher_rb = []
+fisher_sg = []
 
 for i in range(n_sim):
     fisher_auto += [bm_fisher_auto(theta_true, subkeys[i], n_particles_basic)]
     fisher_acc += [bm_fisher_acc(theta_true, subkeys[i], n_particles_basic)]
     fisher_rb += [bm_fisher_rb(theta_true, subkeys[i], n_particles_rb)]
+    fisher_sg += [bm_fisher_sg(theta_true, subkeys[i], n_particles_basic)]
 ```
 
 ```{python}
@@ -500,9 +597,10 @@ plot_df = (
     "theta": np.tile(theta2_names, n_sim),
     "auto": np.array(fisher_auto).ravel(),
     "acc": np.array(fisher_acc).ravel(),
-    "rb": np.array(fisher_rb).ravel()
+    "rb": np.array(fisher_rb).ravel(),
+    "sg": np.array(fisher_sg).ravel()
 })
-    .melt(id_vars=["theta"], value_vars=["auto", "acc", "rb"], var_name="method")
+    .melt(id_vars=["theta"], value_vars=["auto", "acc", "rb", "sg"], var_name="method")
 )
 
 g = sns.catplot(
@@ -522,9 +620,10 @@ plot_df = (
     pd.DataFrame({
     "theta": np.tile(theta2_names, n_sim),
     "acc": np.array(fisher_acc).ravel(),
-    "rb": np.array(fisher_rb).ravel()
+    "rb": np.array(fisher_rb).ravel(),
+    "sg": np.array(fisher_sg).ravel()
 })
-    .melt(id_vars=["theta"], value_vars=["acc", "rb"], var_name="method")
+    .melt(id_vars=["theta"], value_vars=["acc", "rb", "sg"], var_name="method")
 )
 
 g = sns.catplot(
